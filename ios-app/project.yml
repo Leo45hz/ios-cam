@@ -1,0 +1,32 @@
+name: iOSCam
+options:
+  bundleIdPrefix: com.ioscam
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  iOSCam:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: "iOS Cam"
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        NSCameraUsageDescription: "iOS Cam necesita acceso a la cámara para enviarla en alta calidad a tu PC."
+        NSLocalNetworkUsageDescription: "iOS Cam usa la red local para conectarse con tu PC por Wi-Fi."
+        UILaunchScreen: {}
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""

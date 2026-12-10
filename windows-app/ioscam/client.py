@@ -1,0 +1,179 @@
+"""Connection manager for iOS Cam (USB via usbmuxd or Wi-Fi TCP) with auto-reconnect."""
+
+from __future__ import annotations
+
+import queue
+import socket
+import threading
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+from .decoder import H264Decoder
+from .protocol import (
+    DEFAULT_TCP_PORT,
+    FRAME_PING,
+    FRAME_STATUS_JSON,
+    FRAME_VIDEO_H264,
+    encode_control,
+    read_packet,
+)
+from .usbmux import connect_usb_port
+
+
+class IOSCamClient:
+    """Connects to an iPhone running iOS Cam over USB (usbmuxd) or Wi-Fi TCP."""
+
+    def __init__(
+        self,
+        on_frame: Callable[[np.ndarray, int], None],
+        on_status: Callable[[dict[str, Any]], None],
+        on_connection_change: Callable[[str, str], None],
+    ) -> None:
+        self._on_frame = on_frame
+        self._on_status = on_status
+        self._on_connection_change = on_connection_change
+
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._send_queue: queue.Queue[bytes] = queue.Queue(maxsize=64)
+        self._decoder = H264Decoder()
+
+        self._mode: str = "none"  # "usb" | "wifi" | "none"
+        self._target_device_id: int | None = None
+        self._target_ip: str = ""
+        self._target_port: int = DEFAULT_TCP_PORT
+        self._connected = False
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def connect_usb(self, device_id: int, port: int = DEFAULT_TCP_PORT) -> None:
+        self.disconnect()
+        self._mode = "usb"
+        self._target_device_id = device_id
+        self._target_port = port
+        self._start_worker()
+
+    def connect_wifi(self, ip: str, port: int = DEFAULT_TCP_PORT) -> None:
+        self.disconnect()
+        self._mode = "wifi"
+        self._target_ip = ip.strip()
+        self._target_port = port
+        self._start_worker()
+
+    def disconnect(self) -> None:
+        self._stop_event.set()
+        self._connected = False
+        while not self._send_queue.empty():
+            try:
+                self._send_queue.get_nowait()
+            except queue.Empty:
+                break
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+        self._mode = "none"
+        self._on_connection_change("disconnected", "Desconectado")
+
+    def send_command(self, cmd: dict[str, Any]) -> None:
+        if not self._connected:
+            return
+        try:
+            self._send_queue.put_nowait(encode_control(cmd))
+        except queue.Full:
+            pass
+
+    def _start_worker(self) -> None:
+        self._stop_event.clear()
+        self._decoder.reset()
+        self._thread = threading.Thread(target=self._run, name="ioscam-client", daemon=True)
+        self._thread.start()
+
+    def _open_socket(self) -> socket.socket:
+        if self._mode == "usb":
+            assert self._target_device_id is not None
+            return connect_usb_port(self._target_device_id, self._target_port, timeout=3.0)
+        if self._mode == "wifi":
+            sock = socket.create_connection((self._target_ip, self._target_port), timeout=3.0)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(None)
+            return sock
+        raise RuntimeError("Invalid connection mode")
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            sock: socket.socket | None = None
+            writer_stop = threading.Event()
+            try:
+                label = "USB" if self._mode == "usb" else f"Wi-Fi ({self._target_ip})"
+                self._on_connection_change("connecting", f"Conectando por {label}...")
+                sock = self._open_socket()
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
+                self._connected = True
+                self._decoder.reset()
+                self._on_connection_change("connected", f"Conectado por {label}")
+
+                # Ask iOS encoder for an immediate SPS/PPS + IDR keyframe
+                self.send_command({"cmd": "request_keyframe"})
+
+                writer = threading.Thread(
+                    target=self._writer_loop,
+                    args=(sock, writer_stop),
+                    name="ioscam-writer",
+                    daemon=True,
+                )
+                writer.start()
+
+                while not self._stop_event.is_set():
+                    pkt = read_packet(sock)
+                    if pkt.frame_type == FRAME_VIDEO_H264:
+                        frames = self._decoder.decode(pkt.payload, is_keyframe=pkt.is_keyframe)
+                        for rgb in frames:
+                            self._on_frame(rgb, pkt.timestamp_us)
+                    elif pkt.frame_type == FRAME_STATUS_JSON:
+                        try:
+                            self._on_status(pkt.decode_json())
+                        except ValueError:
+                            pass
+                    elif pkt.frame_type == FRAME_PING:
+                        pass
+
+            except ConnectionRefusedError as exc:
+                self._connected = False
+                self._on_connection_change("waiting_app", str(exc))
+                self._sleep_interruptible(1.5)
+            except (OSError, ConnectionError, ValueError) as exc:
+                self._connected = False
+                if not self._stop_event.is_set():
+                    self._on_connection_change("reconnecting", f"Reconectando... ({exc})")
+                    self._sleep_interruptible(1.5)
+            finally:
+                self._connected = False
+                writer_stop.set()
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+    def _writer_loop(self, sock: socket.socket, writer_stop: threading.Event) -> None:
+        while not writer_stop.is_set() and not self._stop_event.is_set():
+            try:
+                payload = self._send_queue.get(timeout=0.3)
+                sock.sendall(payload)
+            except queue.Empty:
+                continue
+            except OSError:
+                break
+
+    def _sleep_interruptible(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            time.sleep(0.1)

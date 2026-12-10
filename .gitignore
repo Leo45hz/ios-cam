@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Xcode / iOS
+ios-app/iOSCam.xcodeproj/
+ios-app/build/
+ios-app/dist/
+*.ipa
+*.xcarchive
+.DS_Store
+xcuserdata/
+DerivedData/
