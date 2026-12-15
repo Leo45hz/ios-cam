@@ -20,12 +20,17 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     @Published private(set) var currentFPS: Int32 = 30
     @Published private(set) var requestedFPS: Int32 = 30
     @Published private(set) var bitrateMbps: Int = 12
+    @Published private(set) var codec: StreamCodec = .h264
     @Published private(set) var zoomFactor: CGFloat = 1.0
     @Published private(set) var isAutoFocus: Bool = true
     @Published private(set) var manualFocusPos: Float = 0.5
     @Published private(set) var exposureEV: Float = 0.0
+    @Published private(set) var isAutoWB: Bool = true
+    @Published private(set) var wbKelvin: Float = 5200.0
     @Published private(set) var stabilizationEnabled: Bool = false
+    @Published private(set) var isPortraitOutput: Bool = false
     @Published private(set) var isTorchOn: Bool = false
+    @Published private(set) var thermalWarning: String? = nil
 
     private let sessionQueue = DispatchQueue(label: "com.ioscam.camera.session")
     private let videoOutputQueue = DispatchQueue(label: "com.ioscam.camera.output", qos: .userInteractive)
@@ -44,7 +49,75 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     override init() {
         super.init()
+        loadPreferences()
         discoverLenses()
+        observeThermalState()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func loadPreferences() {
+        let d = UserDefaults.standard
+        if let savedLens = d.string(forKey: "ioscam.lens") {
+            activeLensId = savedLens
+        }
+        if let savedRes = d.string(forKey: "ioscam.res") {
+            resolutionPreset = savedRes
+            switch savedRes {
+            case "4K":
+                targetWidth = 3840; targetHeight = 2160
+            case "720p":
+                targetWidth = 1280; targetHeight = 720
+            default:
+                targetWidth = 1920; targetHeight = 1080
+            }
+        }
+        let savedFPS = d.integer(forKey: "ioscam.fps")
+        if savedFPS == 24 || savedFPS == 30 || savedFPS == 60 {
+            targetFPS = Int32(savedFPS)
+            requestedFPS = targetFPS
+        }
+        let savedMbps = d.integer(forKey: "ioscam.mbps")
+        if savedMbps >= 4 && savedMbps <= 40 {
+            customBitrateMbps = savedMbps
+            bitrateMbps = savedMbps
+        }
+        if let savedCodec = d.string(forKey: "ioscam.codec"), let c = StreamCodec(rawValue: savedCodec) {
+            codec = c
+        }
+        stabilizationEnabled = d.bool(forKey: "ioscam.stab")
+        isPortraitOutput = d.bool(forKey: "ioscam.portrait")
+    }
+
+    private func observeThermalState() {
+        updateThermalState()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleThermalChange),
+            name: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleThermalChange() {
+        updateThermalState()
+    }
+
+    private func updateThermalState() {
+        let msg: String?
+        switch ProcessInfo.processInfo.thermalState {
+        case .serious:
+            msg = "iPhone caliente"
+        case .critical:
+            msg = "Sobrecalentamiento"
+        default:
+            msg = nil
+        }
+        DispatchQueue.main.async {
+            self.thermalWarning = msg
+        }
     }
 
     func start() {
@@ -76,12 +149,14 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     func selectLens(_ lensId: String) {
+        UserDefaults.standard.set(lensId, forKey: "ioscam.lens")
         sessionQueue.async { [weak self] in
             self?.configureSession(lensId: lensId)
         }
     }
 
     func setResolutionPreset(_ preset: String) {
+        UserDefaults.standard.set(preset, forKey: "ioscam.res")
         switch preset {
         case "4K":
             setResolution(width: 3840, height: 2160)
@@ -94,6 +169,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     func setResolution(width: Int32, height: Int32) {
         let label = width >= 3840 ? "4K" : (width >= 1920 ? "1080p" : "720p")
+        UserDefaults.standard.set(label, forKey: "ioscam.res")
         DispatchQueue.main.async {
             self.resolutionPreset = label
         }
@@ -107,6 +183,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     func setFPS(_ fps: Int32) {
         let clamped = max(15, min(60, fps))
+        UserDefaults.standard.set(Int(clamped), forKey: "ioscam.fps")
         DispatchQueue.main.async {
             self.requestedFPS = clamped
         }
@@ -120,6 +197,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     func setBitrateMbps(_ mbps: Int) {
         let clamped = max(3, min(40, mbps))
         customBitrateMbps = clamped
+        UserDefaults.standard.set(clamped, forKey: "ioscam.mbps")
         DispatchQueue.main.async {
             self.bitrateMbps = clamped
         }
@@ -129,7 +207,19 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
     }
 
+    func setCodec(_ newCodec: StreamCodec) {
+        UserDefaults.standard.set(newCodec.rawValue, forKey: "ioscam.codec")
+        DispatchQueue.main.async {
+            self.codec = newCodec
+        }
+        encoder.setCodec(newCodec)
+        DispatchQueue.main.async {
+            self.onStatusChanged?()
+        }
+    }
+
     func setStabilization(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "ioscam.stab")
         DispatchQueue.main.async {
             self.stabilizationEnabled = enabled
         }
@@ -138,6 +228,41 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             if conn.isVideoStabilizationSupported {
                 conn.preferredVideoStabilizationMode = enabled ? .standard : .off
             }
+            DispatchQueue.main.async { self.onStatusChanged?() }
+        }
+    }
+
+    func setPortraitOutput(_ portrait: Bool) {
+        UserDefaults.standard.set(portrait, forKey: "ioscam.portrait")
+        DispatchQueue.main.async {
+            self.isPortraitOutput = portrait
+        }
+        sessionQueue.async { [weak self] in
+            guard let self, let conn = self.videoOutput.connection(with: .video) else { return }
+            self.applyConnectionOrientation(conn, portrait: portrait)
+            self.encoder.requestKeyframe()
+            DispatchQueue.main.async { self.onStatusChanged?() }
+        }
+    }
+
+    func focusAt(devicePoint: CGPoint) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
+                    device.focusPointOfInterest = devicePoint
+                    device.focusMode = .autoFocus
+                }
+                if device.isExposurePointOfInterestSupported, device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposurePointOfInterest = devicePoint
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self.isAutoFocus = true
+                }
+            } catch {}
         }
     }
 
@@ -185,17 +310,41 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
                 }
-                let targetEV: Float
-                if mode == "auto" {
-                    targetEV = 0.0
-                } else {
-                    targetEV = max(device.minExposureTargetBias, min(device.maxExposureTargetBias, ev))
-                }
+                let targetEV = (mode == "auto")
+                    ? 0.0
+                    : max(device.minExposureTargetBias, min(device.maxExposureTargetBias, ev))
                 device.setExposureTargetBias(targetEV)
                 device.unlockForConfiguration()
                 DispatchQueue.main.async {
                     self.exposureEV = targetEV
                 }
+            } catch {}
+        }
+    }
+
+    func setWhiteBalance(mode: String, kelvin: Float) {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.currentDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if mode == "auto", device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    device.whiteBalanceMode = .continuousAutoWhiteBalance
+                    DispatchQueue.main.async { self.isAutoWB = true }
+                } else if device.isWhiteBalanceModeSupported(.locked) {
+                    let clampedK = max(2800.0, min(8000.0, kelvin))
+                    let tempTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: clampedK, tint: 0)
+                    var gains = device.deviceWhiteBalanceGains(for: tempTint)
+                    let maxG = device.maxWhiteBalanceGain
+                    gains.redGain = max(1.0, min(maxG, gains.redGain))
+                    gains.greenGain = max(1.0, min(maxG, gains.greenGain))
+                    gains.blueGain = max(1.0, min(maxG, gains.blueGain))
+                    device.setWhiteBalanceModeLocked(with: gains)
+                    DispatchQueue.main.async {
+                        self.isAutoWB = false
+                        self.wbKelvin = clampedK
+                    }
+                }
+                device.unlockForConfiguration()
             } catch {}
         }
     }
@@ -213,6 +362,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 device.unlockForConfiguration()
                 DispatchQueue.main.async {
                     self.isTorchOn = enabled
+                    self.onStatusChanged?()
                 }
             } catch {}
         }
@@ -221,7 +371,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     func statusDictionary() -> [String: Any] {
         UIDevice.current.isBatteryMonitoringEnabled = true
         let lensPayload: [[String: String]] = availableLenses.map {
-            ["id": $0.id, "label": $0.label]
+            ["id": $0.id, "label": $0.label, "short": $0.shortLabel]
         }
         return [
             "device": UIDevice.current.name,
@@ -232,7 +382,13 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             "width": Int(currentResolution.width),
             "height": Int(currentResolution.height),
             "fps": Int(currentFPS),
-            "bitrate_mbps": bitrateMbps
+            "bitrate_mbps": bitrateMbps,
+            "codec": codec.rawValue,
+            "stabilization": stabilizationEnabled,
+            "portrait": isPortraitOutput,
+            "torch": isTorchOn,
+            "wb_auto": isAutoWB,
+            "wb_kelvin": Int(wbKelvin)
         ]
     }
 
@@ -271,6 +427,17 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             if !list.contains(where: { $0.id == self.activeLensId }), let first = list.first {
                 self.activeLensId = first.id
             }
+        }
+    }
+
+    private func applyConnectionOrientation(_ conn: AVCaptureConnection, portrait: Bool) {
+        if #available(iOS 17.0, *) {
+            let angle: CGFloat = portrait ? 90 : 0
+            if conn.isVideoRotationAngleSupported(angle) {
+                conn.videoRotationAngle = angle
+            }
+        } else if conn.isVideoOrientationSupported {
+            conn.videoOrientation = portrait ? .portrait : .landscapeRight
         }
     }
 
@@ -321,13 +488,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
 
         if let conn = videoOutput.connection(with: .video) {
-            if #available(iOS 17.0, *) {
-                if conn.isVideoRotationAngleSupported(0) {
-                    conn.videoRotationAngle = 0
-                }
-            } else if conn.isVideoOrientationSupported {
-                conn.videoOrientation = .landscapeRight
-            }
+            applyConnectionOrientation(conn, portrait: isPortraitOutput)
             if conn.isVideoStabilizationSupported {
                 conn.preferredVideoStabilizationMode = stabilizationEnabled ? .standard : .off
             }
@@ -382,7 +543,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
         let defaultMbps = dims.width >= 3840 ? 20 : (dims.width >= 1920 ? 12 : 6)
         let mbps = customBitrateMbps ?? defaultMbps
-        encoder.configure(width: dims.width, height: dims.height, fps: actualFPS, bitrate: mbps * 1_000_000)
+        encoder.configure(width: dims.width, height: dims.height, fps: actualFPS, bitrate: mbps * 1_000_000, codec: codec)
 
         let resLabel = dims.width >= 3840 ? "4K" : (dims.width >= 1920 ? "1080p" : "720p")
         DispatchQueue.main.async {

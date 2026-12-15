@@ -1,4 +1,4 @@
-"""Connection manager for iOS Cam (USB via usbmuxd or Wi-Fi TCP) with decoupled processing."""
+"""Connection manager for iOS Cam (USB via usbmuxd or Wi-Fi TCP) with HEVC/H.264 & RTT ping."""
 
 from __future__ import annotations
 
@@ -10,13 +10,13 @@ from typing import Any, Callable
 
 import numpy as np
 
-from .decoder import H264Decoder
+from .decoder import VideoDecoder
 from .protocol import (
     DEFAULT_TCP_PORT,
     FRAME_PING,
     FRAME_STATUS_JSON,
-    FRAME_VIDEO_H264,
     encode_control,
+    encode_ping,
     read_packet,
 )
 from .usbmux import connect_usb_port
@@ -30,19 +30,18 @@ class IOSCamClient:
         on_frame: Callable[[np.ndarray, int], None],
         on_status: Callable[[dict[str, Any]], None],
         on_connection_change: Callable[[str, str], None],
-        on_bandwidth: Callable[[float], None] | None = None,
+        on_telemetry: Callable[[float, float, str], None] | None = None,
     ) -> None:
         self._on_frame = on_frame
         self._on_status = on_status
         self._on_connection_change = on_connection_change
-        self._on_bandwidth = on_bandwidth
+        self._on_telemetry = on_telemetry
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._send_queue: queue.Queue[bytes] = queue.Queue(maxsize=64)
-        self._decoder = H264Decoder()
+        self._decoder = VideoDecoder("h264")
 
-        # Latest-frame slot decouples TCP reading/decoding from image processing & VirtualCam
         self._slot_lock = threading.Lock()
         self._slot_event = threading.Event()
         self._pending_frame: tuple[np.ndarray, int] | None = None
@@ -53,10 +52,17 @@ class IOSCamClient:
         self._target_ip: str = ""
         self._target_port: int = DEFAULT_TCP_PORT
         self._connected = False
+        self._rtt_ms = 0.0
+        self._mbps = 0.0
+        self._active_codec = "H.264"
 
     @property
     def is_connected(self) -> bool:
         return self._connected
+
+    @property
+    def mode(self) -> str:
+        return self._mode
 
     def set_output_max_height(self, max_height: int | None) -> None:
         self._target_max_height = max_height
@@ -88,6 +94,8 @@ class IOSCamClient:
             self._thread.join(timeout=1.5)
         self._thread = None
         self._mode = "none"
+        self._rtt_ms = 0.0
+        self._mbps = 0.0
         self._on_connection_change("disconnected", "Desconectado")
 
     def send_command(self, cmd: dict[str, Any]) -> None:
@@ -98,10 +106,18 @@ class IOSCamClient:
         except queue.Full:
             pass
 
+    def _enqueue_raw(self, data: bytes) -> None:
+        if not self._connected:
+            return
+        try:
+            self._send_queue.put_nowait(data)
+        except queue.Full:
+            pass
+
     def _start_worker(self) -> None:
         self._stop_event.clear()
         self._slot_event.clear()
-        self._decoder.reset()
+        self._decoder.reset("h264")
         self._thread = threading.Thread(target=self._run, name="ioscam-client", daemon=True)
         self._thread.start()
 
@@ -141,9 +157,8 @@ class IOSCamClient:
                         pass
 
                     self._connected = True
-                    self._decoder.reset()
+                    self._decoder.reset("h264")
                     self._on_connection_change("connected", f"Conectado por {label}")
-
                     self.send_command({"cmd": "request_keyframe"})
 
                     writer = threading.Thread(
@@ -156,23 +171,32 @@ class IOSCamClient:
 
                     bytes_window = 0
                     bw_ts = time.monotonic()
+                    last_ping_ts = 0.0
 
                     while not self._stop_event.is_set():
+                        now = time.monotonic()
+                        if now - last_ping_ts >= 1.5:
+                            last_ping_ts = now
+                            self._enqueue_raw(encode_ping(time.perf_counter_ns() // 1000))
+
                         pkt = read_packet(sock)
                         bytes_window += len(pkt.payload) + 14
                         now = time.monotonic()
                         if now - bw_ts >= 1.0:
-                            mbps = (bytes_window * 8.0) / ((now - bw_ts) * 1_000_000.0)
-                            if self._on_bandwidth is not None:
-                                self._on_bandwidth(mbps)
+                            self._mbps = (bytes_window * 8.0) / ((now - bw_ts) * 1_000_000.0)
+                            if self._on_telemetry is not None:
+                                self._on_telemetry(self._mbps, self._rtt_ms, self._active_codec)
                             bytes_window = 0
                             bw_ts = now
 
-                        if pkt.frame_type == FRAME_VIDEO_H264:
+                        if pkt.is_video:
+                            cname = pkt.codec_name
+                            self._active_codec = "HEVC" if cname == "hevc" else "H.264"
                             frames = self._decoder.decode(
                                 pkt.payload,
                                 is_keyframe=pkt.is_keyframe,
                                 target_max_height=self._target_max_height,
+                                codec_name=cname,
                             )
                             if frames:
                                 latest = frames[-1]
@@ -184,8 +208,13 @@ class IOSCamClient:
                                 self._on_status(pkt.decode_json())
                             except ValueError:
                                 pass
-                        elif pkt.frame_type == FRAME_PING:
-                            pass
+                        elif pkt.frame_type == FRAME_PING and pkt.timestamp_us > 0:
+                            now_us = time.perf_counter_ns() // 1000
+                            rtt = max(0.0, (now_us - pkt.timestamp_us) / 1000.0)
+                            if rtt < 5000.0:
+                                self._rtt_ms = rtt
+                                if self._on_telemetry is not None:
+                                    self._on_telemetry(self._mbps, self._rtt_ms, self._active_codec)
 
                 except ConnectionRefusedError as exc:
                     self._connected = False

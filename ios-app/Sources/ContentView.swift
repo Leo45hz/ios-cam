@@ -4,11 +4,22 @@ import UIKit
 
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
+    var onTapPoint: ((CGPoint, CGPoint) -> Void)?
+    var onPinchScale: ((CGFloat, Bool) -> Void)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTapPoint: onTapPoint, onPinchScale: onPinchScale)
+    }
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(pinch)
         return view
     }
 
@@ -16,31 +27,135 @@ struct CameraPreviewView: UIViewRepresentable {
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
         }
+        context.coordinator.onTapPoint = onTapPoint
+        context.coordinator.onPinchScale = onPinchScale
     }
 
     final class PreviewUIView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
     }
+
+    final class Coordinator: NSObject {
+        var onTapPoint: ((CGPoint, CGPoint) -> Void)?
+        var onPinchScale: ((CGFloat, Bool) -> Void)?
+
+        init(onTapPoint: ((CGPoint, CGPoint) -> Void)?, onPinchScale: ((CGFloat, Bool) -> Void)?) {
+            self.onTapPoint = onTapPoint
+            self.onPinchScale = onPinchScale
+        }
+
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view as? PreviewUIView else { return }
+            let screenPt = gesture.location(in: view)
+            let devicePt = view.previewLayer.captureDevicePointConverted(fromLayerPoint: screenPt)
+            onTapPoint?(screenPt, devicePt)
+        }
+
+        @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            if gesture.state == .began {
+                onPinchScale?(1.0, true)
+            } else if gesture.state == .changed {
+                onPinchScale?(gesture.scale, false)
+            }
+        }
+    }
+}
+
+struct RuleOfThirdsGrid: View {
+    var body: some View {
+        GeometryReader { geo in
+            Path { p in
+                let w = geo.size.width
+                let h = geo.size.height
+                for i in 1...2 {
+                    let x = w * CGFloat(i) / 3.0
+                    p.move(to: CGPoint(x: x, y: 0))
+                    p.addLine(to: CGPoint(x: x, y: h))
+                    let y = h * CGFloat(i) / 3.0
+                    p.move(to: CGPoint(x: 0, y: y))
+                    p.addLine(to: CGPoint(x: w, y: y))
+                }
+            }
+            .stroke(Color.white.opacity(0.22), lineWidth: 0.8)
+        }
+        .allowsHitTesting(false)
+    }
 }
 
 struct ContentView: View {
     @StateObject private var camera = CameraEngine()
     @StateObject private var transport = TransportServer()
+
     @State private var oledDimmed = false
     @State private var showStudioSheet = false
+    @State private var showGrid = false
     @State private var copiedIPToast = false
+    @State private var focusReticlePoint: CGPoint? = nil
+    @State private var pinchStartZoom: CGFloat = 1.0
+    @State private var showZoomBadge = false
+    @State private var pulseLive = false
 
     private let resolutions = ["720p", "1080p", "4K"]
     private let fpsOptions: [Int32] = [24, 30, 60]
-    private let bitrateOptions = [8, 15, 25]
+    private let bitrateOptions = [8, 12, 20, 25]
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            CameraPreviewView(session: camera.session)
-                .ignoresSafeArea()
+            CameraPreviewView(
+                session: camera.session,
+                onTapPoint: { screenPt, devicePt in
+                    triggerHaptic(.light)
+                    camera.focusAt(devicePoint: devicePt)
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) {
+                        focusReticlePoint = screenPt
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            focusReticlePoint = nil
+                        }
+                    }
+                },
+                onPinchScale: { scale, began in
+                    if began {
+                        pinchStartZoom = camera.zoomFactor
+                    } else {
+                        let newZoom = max(1.0, min(5.0, pinchStartZoom * scale))
+                        camera.setZoom(newZoom)
+                        showZoomBadge = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
+                            showZoomBadge = false
+                        }
+                    }
+                }
+            )
+            .ignoresSafeArea()
+
+            if showGrid && !oledDimmed {
+                RuleOfThirdsGrid()
+                    .ignoresSafeArea()
+            }
+
+            if let pt = focusReticlePoint, !oledDimmed {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color.amberFocus, lineWidth: 2)
+                    .frame(width: 72, height: 72)
+                    .position(pt)
+                    .allowsHitTesting(false)
+                    .transition(.scale(scale: 1.35).combined(with: .opacity))
+            }
+
+            if showZoomBadge && !oledDimmed {
+                Text(String(format: "%.1fx", camera.zoomFactor))
+                    .font(.system(size: 15, weight: .bold, design: .rounded).monospacedDigit())
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .foregroundColor(.white)
+                    .allowsHitTesting(false)
+            }
 
             if oledDimmed {
                 oledOverlay
@@ -56,6 +171,9 @@ struct ContentView: View {
             wirePipeline()
             camera.start()
             transport.start()
+            withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+                pulseLive = true
+            }
         }
         .onDisappear {
             camera.stop()
@@ -64,23 +182,26 @@ struct ContentView: View {
     }
 
     private var oledOverlay: some View {
-        Color.black.opacity(0.97)
+        Color.black.opacity(0.98)
             .ignoresSafeArea()
-            .onTapGesture { oledDimmed = false }
+            .onTapGesture {
+                triggerHaptic(.light)
+                oledDimmed = false
+            }
             .overlay(
                 VStack(spacing: 10) {
                     Image(systemName: "moon.stars.fill")
-                        .font(.system(size: 28))
-                        .foregroundColor(.white.opacity(0.38))
+                        .font(.system(size: 30))
+                        .foregroundColor(.white.opacity(0.32))
                     Text("Ahorro OLED activo")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.white.opacity(0.5))
-                    Text("\(camera.currentResolution.width)×\(camera.currentResolution.height) • \(camera.currentFPS) FPS")
+                        .foregroundColor(.white.opacity(0.48))
+                    Text("\(camera.currentResolution.width)×\(camera.currentResolution.height)  •  \(camera.currentFPS) FPS  •  \(camera.codec.rawValue.uppercased())")
                         .font(.caption.monospacedDigit())
-                        .foregroundColor(.white.opacity(0.32))
-                    Text("Toca en cualquier parte para despertar")
-                        .font(.caption2)
                         .foregroundColor(.white.opacity(0.28))
+                    Text("Toca para mostrar la vista previa")
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.24))
                         .padding(.top, 4)
                 }
             )
@@ -89,13 +210,25 @@ struct ContentView: View {
     private var mainHUD: some View {
         VStack(spacing: 0) {
             topBar
+            if let warn = camera.thermalWarning {
+                HStack(spacing: 6) {
+                    Image(systemName: "thermometer.high")
+                    Text("\(warn) — considera bajar a 1080p o activar Ahorro OLED")
+                }
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.85), in: Capsule())
+                .foregroundColor(.black)
+                .padding(.top, 6)
+            }
             Spacer()
             if copiedIPToast {
-                Text("IP copiada al portapapeles")
+                Text("IP Wi-Fi copiada: \(transport.localIPAddress)")
                     .font(.caption.bold())
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(Color.green.opacity(0.88), in: Capsule())
+                    .background(Color.emeraldStudio.opacity(0.92), in: Capsule())
                     .foregroundColor(.white)
                     .padding(.bottom, 10)
             }
@@ -104,25 +237,27 @@ struct ContentView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
+                triggerHaptic(.light)
                 UIPasteboard.general.string = transport.localIPAddress
                 withAnimation { copiedIPToast = true }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
                     withAnimation { copiedIPToast = false }
                 }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 9) {
                     Circle()
-                        .fill(transport.isClientConnected ? Color.green : Color.orange)
+                        .fill(transport.isClientConnected ? Color.emeraldStudio : Color.orange)
                         .frame(width: 9, height: 9)
+                        .scaleEffect(transport.isClientConnected && pulseLive ? 1.25 : 0.9)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(transport.statusMessage)
                             .font(.caption.weight(.bold))
                             .foregroundColor(.white)
-                        Text("IP: \(transport.localIPAddress)  •  \(camera.currentResolution.width)×\(camera.currentResolution.height) @ \(camera.currentFPS)Hz")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundColor(.white.opacity(0.75))
+                        Text("\(transport.localIPAddress)  •  \(camera.currentResolution.width)×\(camera.currentResolution.height) @ \(camera.currentFPS)Hz  •  \(camera.codec.rawValue.uppercased())")
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                            .foregroundColor(.white.opacity(0.78))
                     }
                 }
                 .padding(.horizontal, 12)
@@ -132,112 +267,157 @@ struct ContentView: View {
 
             Spacer()
 
-            Button {
+            hudCircleButton(
+                icon: "grid",
+                active: showGrid,
+                activeColor: .blue
+            ) {
+                showGrid.toggle()
+            }
+
+            hudCircleButton(
+                icon: camera.isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill",
+                active: camera.isTorchOn,
+                activeColor: .yellow,
+                activeForeground: .black
+            ) {
                 camera.setTorch(!camera.isTorchOn)
-            } label: {
-                Image(systemName: camera.isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 38, height: 38)
-                    .background(camera.isTorchOn ? AnyShapeStyle(Color.yellow.opacity(0.85)) : AnyShapeStyle(.ultraThinMaterial), in: Circle())
-                    .foregroundColor(camera.isTorchOn ? .black : .white)
             }
 
-            Button {
+            hudCircleButton(
+                icon: "slider.horizontal.3",
+                active: false
+            ) {
                 showStudioSheet = true
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 38, height: 38)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .foregroundColor(.white)
             }
 
-            Button {
+            hudCircleButton(
+                icon: "moon.fill",
+                active: false
+            ) {
                 oledDimmed = true
-            } label: {
-                Image(systemName: "moon.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 38, height: 38)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .foregroundColor(.white)
             }
         }
         .padding(.horizontal, 14)
         .padding(.top, 10)
     }
 
+    private func hudCircleButton(
+        icon: String,
+        active: Bool,
+        activeColor: Color = .blue,
+        activeForeground: Color = .white,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            triggerHaptic(.light)
+            action()
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 36, height: 36)
+                .background(
+                    active ? AnyShapeStyle(activeColor.opacity(0.9)) : AnyShapeStyle(.ultraThinMaterial),
+                    in: Circle()
+                )
+                .foregroundColor(active ? activeForeground : .white)
+        }
+    }
+
     private var bottomDock: some View {
         VStack(spacing: 10) {
-            // Resolution + FPS / Hz selector right on the iPhone
-            HStack(spacing: 8) {
-                HStack(spacing: 4) {
+            // Row 1: Resolution + FPS/Hz + Codec pill
+            HStack(spacing: 6) {
+                HStack(spacing: 3) {
                     ForEach(resolutions, id: \.self) { res in
                         Button {
+                            triggerHaptic(.medium)
                             camera.setResolutionPreset(res)
                         } label: {
                             Text(res)
-                                .font(.caption.weight(.bold))
-                                .padding(.horizontal, 10)
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
                                 .background(
-                                    camera.resolutionPreset == res ? Color.blue : Color.white.opacity(0.08),
+                                    camera.resolutionPreset == res ? Color.blue : Color.clear,
                                     in: Capsule()
                                 )
                                 .foregroundColor(.white)
                         }
                     }
                 }
-                .padding(4)
+                .padding(3)
                 .background(Color.black.opacity(0.45), in: Capsule())
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
                     ForEach(fpsOptions, id: \.self) { fps in
                         Button {
+                            triggerHaptic(.medium)
                             camera.setFPS(fps)
                         } label: {
-                            Text("\(fps) FPS")
-                                .font(.caption.weight(.bold))
-                                .padding(.horizontal, 10)
+                            Text("\(fps)")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
                                 .background(
-                                    camera.requestedFPS == fps ? Color.emerald : Color.white.opacity(0.08),
+                                    camera.requestedFPS == fps ? Color.emeraldStudio : Color.clear,
                                     in: Capsule()
                                 )
                                 .foregroundColor(.white)
                         }
                     }
                 }
-                .padding(4)
+                .padding(3)
                 .background(Color.black.opacity(0.45), in: Capsule())
+
+                Button {
+                    triggerHaptic(.medium)
+                    camera.setCodec(camera.codec == .h264 ? .hevc : .h264)
+                } label: {
+                    Text(camera.codec == .hevc ? "HEVC" : "H264")
+                        .font(.caption2.weight(.heavy))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                        .background(
+                            camera.codec == .hevc ? Color.purple.opacity(0.85) : Color.white.opacity(0.14),
+                            in: Capsule()
+                        )
+                        .foregroundColor(.white)
+                }
             }
 
-            // Physical Lens selector
+            // Row 2: Physical Lenses
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(camera.availableLenses) { lens in
                         Button {
+                            triggerHaptic(.medium)
                             camera.selectLens(lens.id)
                         } label: {
-                            Text(lens.label)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(
-                                    camera.activeLensId == lens.id
-                                        ? Color.blue
-                                        : Color.white.opacity(0.12),
-                                    in: Capsule()
-                                )
-                                .foregroundColor(.white)
+                            HStack(spacing: 5) {
+                                Image(systemName: lens.position == .front ? "person.crop.circle" : "camera.aperture")
+                                    .font(.caption2)
+                                Text(lens.shortLabel)
+                                    .font(.caption.weight(.bold))
+                            }
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(
+                                camera.activeLensId == lens.id
+                                    ? Color.blue
+                                    : Color.white.opacity(0.13),
+                                in: Capsule()
+                            )
+                            .foregroundColor(.white)
                         }
                     }
                 }
             }
         }
-        .padding(14)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
     }
@@ -245,17 +425,30 @@ struct ContentView: View {
     private var studioSettingsSheet: some View {
         NavigationStack {
             Form {
-                Section("Calidad de transmisión (Bitrate)") {
+                Section("Transmisión y Video") {
+                    Picker("Codec", selection: Binding(
+                        get: { camera.codec },
+                        set: { camera.setCodec($0) }
+                    )) {
+                        Text("H.264 (Baja Latencia)").tag(StreamCodec.h264)
+                        Text("HEVC H.265 (4K Wi-Fi)").tag(StreamCodec.hevc)
+                    }
+                    .pickerStyle(.segmented)
+
                     Picker("Bitrate", selection: Binding(
                         get: { camera.bitrateMbps },
                         set: { camera.setBitrateMbps($0) }
                     )) {
                         ForEach(bitrateOptions, id: \.self) { mbps in
-                            Text(mbps == 8 ? "8 Mbps (Fluido Wi-Fi)" : (mbps == 15 ? "15 Mbps (Alta)" : "25 Mbps (Máxima USB)"))
-                                .tag(mbps)
+                            Text("\(mbps)M").tag(mbps)
                         }
                     }
                     .pickerStyle(.segmented)
+
+                    Toggle("Salida Vertical (Portrait)", isOn: Binding(
+                        get: { camera.isPortraitOutput },
+                        set: { camera.setPortraitOutput($0) }
+                    ))
 
                     Toggle("Estabilización electrónica", isOn: Binding(
                         get: { camera.stabilizationEnabled },
@@ -263,7 +456,7 @@ struct ContentView: View {
                     ))
                 }
 
-                Section("Óptica y Exposición") {
+                Section("Óptica, Enfoque y Color") {
                     VStack(alignment: .leading) {
                         Text("Zoom: \(String(format: "%.1fx", camera.zoomFactor))")
                         Slider(
@@ -307,9 +500,30 @@ struct ContentView: View {
                             step: 0.1
                         )
                     }
+
+                    Toggle("Balance de blancos automático", isOn: Binding(
+                        get: { camera.isAutoWB },
+                        set: { auto in
+                            camera.setWhiteBalance(mode: auto ? "auto" : "manual", kelvin: camera.wbKelvin)
+                        }
+                    ))
+
+                    if !camera.isAutoWB {
+                        VStack(alignment: .leading) {
+                            Text("Temperatura: \(Int(camera.wbKelvin))K")
+                            Slider(
+                                value: Binding(
+                                    get: { Double(camera.wbKelvin) },
+                                    set: { camera.setWhiteBalance(mode: "manual", kelvin: Float($0)) }
+                                ),
+                                in: 2800...8000,
+                                step: 100
+                            )
+                        }
+                    }
                 }
             }
-            .navigationTitle("Ajustes de Estudio")
+            .navigationTitle("Estudio iOS Cam")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -320,13 +534,18 @@ struct ContentView: View {
         .presentationDetents([.medium, .large])
     }
 
+    private func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        let gen = UIImpactFeedbackGenerator(style: style)
+        gen.impactOccurred()
+    }
+
     private func wirePipeline() {
         camera.shouldAcceptFrame = { [weak transport] in
             transport?.canAcceptVideoFrame ?? false
         }
 
-        camera.encoder.onEncodedFrame = { [weak transport] data, isKeyframe, tsUs in
-            transport?.sendVideoFrame(data: data, isKeyframe: isKeyframe, timestampUs: tsUs)
+        camera.encoder.onEncodedFrame = { [weak transport] data, isKeyframe, tsUs, isHEVC in
+            transport?.sendVideoFrame(data: data, isKeyframe: isKeyframe, timestampUs: tsUs, isHEVC: isHEVC)
         }
 
         camera.onStatusChanged = { [weak camera, weak transport] in
@@ -361,6 +580,10 @@ struct ContentView: View {
                 if let mbps = cmd["mbps"] as? Int {
                     camera.setBitrateMbps(mbps)
                 }
+            case "set_codec":
+                if let raw = cmd["codec"] as? String, let c = StreamCodec(rawValue: raw) {
+                    camera.setCodec(c)
+                }
             case "set_zoom":
                 if let z = cmd["zoom"] as? Double {
                     camera.setZoom(CGFloat(z))
@@ -373,9 +596,18 @@ struct ContentView: View {
                 let mode = cmd["mode"] as? String ?? "auto"
                 let ev = (cmd["ev"] as? Double).map(Float.init) ?? 0.0
                 camera.setExposure(mode: mode, ev: ev)
+            case "set_wb":
+                let mode = cmd["mode"] as? String ?? "auto"
+                let kelvin = (cmd["kelvin"] as? Double).map(Float.init) ?? 5200.0
+                camera.setWhiteBalance(mode: mode, kelvin: kelvin)
+            case "set_stabilization":
+                camera.setStabilization(cmd["enabled"] as? Bool ?? false)
+            case "set_orientation":
+                camera.setPortraitOutput((cmd["mode"] as? String) == "portrait")
             case "set_torch":
-                let enabled = cmd["enabled"] as? Bool ?? false
-                camera.setTorch(enabled)
+                camera.setTorch(cmd["enabled"] as? Bool ?? false)
+            case "set_oled":
+                oledDimmed = cmd["enabled"] as? Bool ?? false
             default:
                 break
             }
@@ -384,5 +616,6 @@ struct ContentView: View {
 }
 
 private extension Color {
-    static let emerald = Color(red: 0.06, green: 0.72, blue: 0.51)
+    static let emeraldStudio = Color(red: 0.06, green: 0.72, blue: 0.51)
+    static let amberFocus = Color(red: 0.96, green: 0.72, blue: 0.14)
 }

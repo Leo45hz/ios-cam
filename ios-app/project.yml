@@ -14,8 +14,8 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: "iOS Cam"
-        CFBundleShortVersionString: "1.1.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "3"
         NSCameraUsageDescription: "iOS Cam necesita acceso a la cámara para enviarla en alta calidad a tu PC."
         NSLocalNetworkUsageDescription: "iOS Cam usa la red local para conectarse con tu PC por Wi-Fi."
         UILaunchScreen: {}

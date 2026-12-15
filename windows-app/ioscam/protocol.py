@@ -12,10 +12,10 @@ DEFAULT_TCP_PORT = 54321
 DEFAULT_UDP_DISCOVERY_PORT = 54322
 
 FRAME_VIDEO_H264 = 0x01
-FRAME_VIDEO_HEVC = 0x05    # H.265/HEVC
 FRAME_STATUS_JSON = 0x02
 FRAME_CONTROL_JSON = 0x03
 FRAME_PING = 0x04
+FRAME_VIDEO_HEVC = 0x05
 
 FLAG_KEYFRAME = 0x01
 
@@ -36,10 +36,12 @@ class Packet:
         return bool(self.flags & FLAG_KEYFRAME)
 
     @property
-    def codec(self) -> str:
-        if self.frame_type == FRAME_VIDEO_HEVC:
-            return "hevc"
-        return "h264"
+    def is_video(self) -> bool:
+        return self.frame_type in (FRAME_VIDEO_H264, FRAME_VIDEO_HEVC)
+
+    @property
+    def codec_name(self) -> str:
+        return "hevc" if self.frame_type == FRAME_VIDEO_HEVC else "h264"
 
     def decode_json(self) -> dict[str, Any]:
         return json.loads(self.payload.decode("utf-8"))
@@ -47,7 +49,7 @@ class Packet:
 
 def encode_packet(
     frame_type: int,
-    payload: bytes,
+    payload: bytes = b"",
     flags: int = 0,
     timestamp_us: int = 0,
 ) -> bytes:
@@ -58,6 +60,10 @@ def encode_packet(
 def encode_control(command: dict[str, Any]) -> bytes:
     raw = json.dumps(command, separators=(",", ":")).encode("utf-8")
     return encode_packet(FRAME_CONTROL_JSON, raw)
+
+
+def encode_ping(timestamp_us: int) -> bytes:
+    return encode_packet(FRAME_PING, b"", flags=0, timestamp_us=timestamp_us)
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:

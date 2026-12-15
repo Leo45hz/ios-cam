@@ -5,8 +5,8 @@ import UIKit
 
 final class TransportServer: ObservableObject {
     @Published private(set) var isClientConnected = false
-    @Published private(set) var statusMessage = "Esperando PC (USB o Wi-Fi)"
-    @Published private(set) var localIPAddress = "0.0.0.0"
+    @Published private(set) var statusMessage = "Esperando PC"
+    @Published private(set) var localIPAddress = "Sin Wi-Fi"
 
     private var listener: NWListener?
     private var activeConnection: NWConnection?
@@ -24,7 +24,6 @@ final class TransportServer: ObservableObject {
     var onClientConnected: (() -> Void)?
 
     /// Fast non-blocking backpressure check before encoding a camera frame.
-    /// Prevents TCP send buffer bloat (multi-second lag) when Wi-Fi or PC decoder slows down.
     var canAcceptVideoFrame: Bool {
         stateLock.lock()
         let ok = connectionReady && inFlightVideoFrames < maxInFlightVideoFrames
@@ -55,10 +54,11 @@ final class TransportServer: ObservableObject {
         listener = nil
     }
 
-    func sendVideoFrame(data: Data, isKeyframe: Bool, timestampUs: UInt64) {
+    func sendVideoFrame(data: Data, isKeyframe: Bool, timestampUs: UInt64, isHEVC: Bool) {
         let flags: UInt8 = isKeyframe ? CamProtocol.flagKeyframe : 0
+        let frameType = isHEVC ? CamProtocol.frameVideoHEVC : CamProtocol.frameVideoH264
         let packet = CamProtocol.encodePacket(
-            type: CamProtocol.frameVideoH264,
+            type: frameType,
             flags: flags,
             timestampUs: timestampUs,
             payload: data
@@ -98,6 +98,16 @@ final class TransportServer: ObservableObject {
         }
     }
 
+    private func sendPong(timestampUs: UInt64, over conn: NWConnection) {
+        let packet = CamProtocol.encodePacket(
+            type: CamProtocol.framePing,
+            flags: 0,
+            timestampUs: timestampUs,
+            payload: Data()
+        )
+        conn.send(content: packet, completion: .contentProcessed { _ in })
+    }
+
     private func decrementInFlight() {
         stateLock.lock()
         inFlightVideoFrames = max(0, inFlightVideoFrames - 1)
@@ -117,7 +127,7 @@ final class TransportServer: ObservableObject {
             l.stateUpdateHandler = { [weak self] state in
                 if case .failed(let err) = state {
                     DispatchQueue.main.async {
-                        self?.statusMessage = "Error servidor: \(err.localizedDescription)"
+                        self?.statusMessage = "Error TCP: \(err.localizedDescription)"
                     }
                 }
             }
@@ -130,7 +140,7 @@ final class TransportServer: ObservableObject {
             self.listener = l
         } catch {
             DispatchQueue.main.async {
-                self.statusMessage = "No se pudo iniciar TCP: \(error.localizedDescription)"
+                self.statusMessage = "Error TCP: \(error.localizedDescription)"
             }
         }
     }
@@ -156,7 +166,7 @@ final class TransportServer: ObservableObject {
 
                 DispatchQueue.main.async {
                     self.isClientConnected = true
-                    self.statusMessage = "Conectado a PC"
+                    self.statusMessage = "En vivo • PC"
                     self.onClientConnected?()
                 }
                 self.receiveLoop(conn)
@@ -169,7 +179,7 @@ final class TransportServer: ObservableObject {
 
                     DispatchQueue.main.async {
                         self.isClientConnected = false
-                        self.statusMessage = "Esperando PC (USB o Wi-Fi)"
+                        self.statusMessage = "Esperando PC"
                     }
                 }
             default:
@@ -184,11 +194,15 @@ final class TransportServer: ObservableObject {
             guard let self else { return }
             if let data, !data.isEmpty {
                 let packets = self.accumulator.append(data)
-                for pkt in packets where pkt.type == CamProtocol.frameControlJSON {
-                    if let obj = try? JSONSerialization.jsonObject(with: pkt.payload) as? [String: Any] {
-                        DispatchQueue.main.async {
-                            self.onControlCommand?(obj)
+                for pkt in packets {
+                    if pkt.type == CamProtocol.frameControlJSON {
+                        if let obj = try? JSONSerialization.jsonObject(with: pkt.payload) as? [String: Any] {
+                            DispatchQueue.main.async {
+                                self.onControlCommand?(obj)
+                            }
                         }
+                    } else if pkt.type == CamProtocol.framePing {
+                        self.sendPong(timestampUs: pkt.timestampUs, over: conn)
                     }
                 }
             }
