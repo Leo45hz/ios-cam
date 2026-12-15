@@ -7,6 +7,9 @@ __pycache__/
 venv/
 dist/
 build/
+build_exe/
+*.exe
+*.spec
 
 # Xcode / iOS
 ios-app/iOSCam.xcodeproj/

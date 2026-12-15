@@ -12,6 +12,7 @@ DEFAULT_TCP_PORT = 54321
 DEFAULT_UDP_DISCOVERY_PORT = 54322
 
 FRAME_VIDEO_H264 = 0x01
+FRAME_VIDEO_HEVC = 0x05    # H.265/HEVC
 FRAME_STATUS_JSON = 0x02
 FRAME_CONTROL_JSON = 0x03
 FRAME_PING = 0x04
@@ -33,6 +34,12 @@ class Packet:
     @property
     def is_keyframe(self) -> bool:
         return bool(self.flags & FLAG_KEYFRAME)
+
+    @property
+    def codec(self) -> str:
+        if self.frame_type == FRAME_VIDEO_HEVC:
+            return "hevc"
+        return "h264"
 
     def decode_json(self) -> dict[str, Any]:
         return json.loads(self.payload.decode("utf-8"))

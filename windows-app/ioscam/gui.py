@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 import threading
 import time
 from fractions import Fraction
@@ -23,6 +25,17 @@ from .usbmux import USBDevice, USBMuxWatcher
 from .virtual_cam import VirtualCamOutput
 
 
+def _resolve_asset_path(rel_path: str) -> str | None:
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        candidate = os.path.join(base, rel_path)
+        if os.path.exists(candidate):
+            return candidate
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidate = os.path.join(here, rel_path)
+    return candidate if os.path.exists(candidate) else None
+
+
 class IOSCamApp(ctk.CTk):
     """Main desktop application window."""
 
@@ -33,9 +46,16 @@ class IOSCamApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title("iOS Cam — Studio Webcam para iPhone")
-        self.geometry("1240x780")
-        self.minsize(980, 660)
+        self.geometry("1260x800")
+        self.minsize(1000, 680)
         self.configure(fg_color="#0D1017")
+
+        ico = _resolve_asset_path(os.path.join("assets", "icon.ico"))
+        if ico:
+            try:
+                self.iconbitmap(ico)
+            except Exception:
+                pass
 
         # State
         self._frame_lock = threading.Lock()
@@ -44,6 +64,7 @@ class IOSCamApp(ctk.CTk):
         self._fps_counter = 0
         self._fps_last_ts = time.monotonic()
         self._measured_fps = 0.0
+        self._measured_mbps = 0.0
         self._current_res = (1920, 1080)
         self._target_fps = 30
         self._device_status: dict[str, Any] = {}
@@ -68,6 +89,7 @@ class IOSCamApp(ctk.CTk):
             on_frame=self._handle_incoming_frame,
             on_status=self._handle_status,
             on_connection_change=self._handle_connection_change,
+            on_bandwidth=self._handle_bandwidth,
         )
         self._usb_watcher = USBMuxWatcher(on_change=self._handle_usb_change)
         self._wifi_discovery = WifiDiscovery(on_change=self._handle_wifi_change)
@@ -86,10 +108,9 @@ class IOSCamApp(ctk.CTk):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        # Left sidebar
         self._sidebar = ctk.CTkScrollableFrame(
             self,
-            width=330,
+            width=340,
             corner_radius=0,
             fg_color="#141824",
             scrollbar_button_color="#2A3142",
@@ -98,7 +119,7 @@ class IOSCamApp(ctk.CTk):
 
         title_lbl = ctk.CTkLabel(
             self._sidebar,
-            text="iOS Cam",
+            text="iOS Cam Studio",
             font=ctk.CTkFont(size=22, weight="bold"),
             text_color="#F8FAFC",
         )
@@ -106,7 +127,7 @@ class IOSCamApp(ctk.CTk):
 
         subtitle_lbl = ctk.CTkLabel(
             self._sidebar,
-            text="Calidad completa de iPhone sin límites",
+            text="4K / 60 FPS sin marca de agua ni pagos",
             font=ctk.CTkFont(size=12),
             text_color="#94A3B8",
         )
@@ -116,14 +137,12 @@ class IOSCamApp(ctk.CTk):
         self._build_camera_section()
         self._build_image_section()
 
-        # Right preview area
         right = ctk.CTkFrame(self, corner_radius=0, fg_color="#0D1017")
         right.grid(row=0, column=1, sticky="nsew", padx=14, pady=14)
         right.grid_rowconfigure(1, weight=1)
         right.grid_columnconfigure(0, weight=1)
 
-        # Top toolbar
-        topbar = ctk.CTkFrame(right, fg_color="#141824", corner_radius=12, height=58)
+        topbar = ctk.CTkFrame(right, fg_color="#141824", corner_radius=12, height=60)
         topbar.grid(row=0, column=0, sticky="ew", pady=(0, 12))
         topbar.grid_columnconfigure(1, weight=1)
 
@@ -137,7 +156,7 @@ class IOSCamApp(ctk.CTk):
 
         self._stats_label = ctk.CTkLabel(
             topbar,
-            text="0x0 @ 0 FPS  |  Cámara Virtual: Apagada",
+            text="0×0 @ 0 FPS  |  0.0 Mbps  |  Cámara Virtual: Apagada",
             font=ctk.CTkFont(size=12),
             text_color="#94A3B8",
         )
@@ -153,9 +172,8 @@ class IOSCamApp(ctk.CTk):
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._toggle_virtual_cam,
         )
-        self._vcam_btn.grid(row=0, column=2, padx=14, pady=11, sticky="e")
+        self._vcam_btn.grid(row=0, column=2, padx=14, pady=12, sticky="e")
 
-        # Preview canvas
         self._preview_frame = ctk.CTkFrame(right, fg_color="#090B10", corner_radius=14)
         self._preview_frame.grid(row=1, column=0, sticky="nsew")
         self._preview_frame.grid_rowconfigure(0, weight=1)
@@ -164,11 +182,11 @@ class IOSCamApp(ctk.CTk):
         self._preview_label = ctk.CTkLabel(
             self._preview_frame,
             text=(
-                "Conecta tu iPhone por USB o Wi-Fi\n"
+                "Conecta tu iPhone por cable USB o Wi-Fi\n"
                 "y abre la app iOS Cam en el teléfono.\n\n"
-                "¿Aún no instalas la app en tu iPhone?\n"
-                "Pulsa «Probar Simulador Local» en la barra izquierda\n"
-                "para verificar la Cámara Virtual en Zoom / Discord / OBS."
+                "Consejo para 4K 60 FPS sin retraso:\n"
+                "Usa cable USB (con 'Dispositivos Apple') o Wi-Fi 5 GHz,\n"
+                "y deja 'Salida Cámara Virtual' en 1080p si usas Discord/Zoom."
             ),
             font=ctk.CTkFont(size=15),
             text_color="#94A3B8",
@@ -284,7 +302,7 @@ class IOSCamApp(ctk.CTk):
 
         self._fps_menu = ctk.CTkOptionMenu(
             res_row,
-            values=["30 FPS", "60 FPS"],
+            values=["30 FPS", "60 FPS", "24 FPS"],
             width=96,
             fg_color="#252D40",
             button_color="#334155",
@@ -292,11 +310,34 @@ class IOSCamApp(ctk.CTk):
         )
         self._fps_menu.pack(side="right")
 
-        self._zoom_slider = self._add_slider(
-            card, "Zoom digital/óptico", 1.0, 5.0, 1.0, self._on_zoom_change
+        ctk.CTkLabel(card, text="Bitrate / Fluidez", font=ctk.CTkFont(size=12), text_color="#CBD5E1").pack(
+            anchor="w", padx=12, pady=(2, 2)
+        )
+        self._bitrate_menu = ctk.CTkOptionMenu(
+            card,
+            values=["12 Mbps (Equilibrado)", "8 Mbps (Wi-Fi Fluido)", "20 Mbps (Alta 4K)", "25 Mbps (Máxima USB)"],
+            fg_color="#252D40",
+            button_color="#334155",
+            command=self._on_bitrate_change,
+        )
+        self._bitrate_menu.pack(fill="x", padx=12, pady=(0, 8))
+
+        ctk.CTkLabel(card, text="Salida PC / Cámara Virtual", font=ctk.CTkFont(size=12), text_color="#CBD5E1").pack(
+            anchor="w", padx=12, pady=(2, 2)
+        )
+        self._out_res_menu = ctk.CTkOptionMenu(
+            card,
+            values=["Nativa (Igual al iPhone)", "1080p (Ultra fluido para 4K)", "720p (Máximo FPS)"],
+            fg_color="#252D40",
+            button_color="#334155",
+            command=self._on_output_scale_change,
+        )
+        self._out_res_menu.pack(fill="x", padx=12, pady=(0, 8))
+
+        self._zoom_slider, self._zoom_val_lbl = self._add_slider(
+            card, "Zoom", 1.0, 5.0, 1.0, "{:.1f}x", self._on_zoom_change
         )
 
-        # Focus
         focus_row = ctk.CTkFrame(card, fg_color="transparent")
         focus_row.pack(fill="x", padx=12, pady=(4, 0))
         self._auto_focus_switch = ctk.CTkSwitch(
@@ -307,11 +348,10 @@ class IOSCamApp(ctk.CTk):
         )
         self._auto_focus_switch.select()
         self._auto_focus_switch.pack(anchor="w")
-        self._focus_slider = self._add_slider(
-            card, "Enfoque manual", 0.0, 1.0, 0.5, self._on_focus_manual
+        self._focus_slider, self._focus_val_lbl = self._add_slider(
+            card, "Enfoque manual", 0.0, 1.0, 0.5, "{:.2f}", self._on_focus_manual
         )
 
-        # Exposure
         exp_row = ctk.CTkFrame(card, fg_color="transparent")
         exp_row.pack(fill="x", padx=12, pady=(4, 0))
         self._auto_exp_switch = ctk.CTkSwitch(
@@ -322,11 +362,10 @@ class IOSCamApp(ctk.CTk):
         )
         self._auto_exp_switch.select()
         self._auto_exp_switch.pack(anchor="w")
-        self._exp_slider = self._add_slider(
-            card, "Compensación EV", -2.5, 2.5, 0.0, self._on_exposure_bias
+        self._exp_slider, self._exp_val_lbl = self._add_slider(
+            card, "Compensación EV", -2.5, 2.5, 0.0, "{:+.1f}", self._on_exposure_bias
         )
 
-        # Torch
         self._torch_switch = ctk.CTkSwitch(
             card,
             text="Linterna / Luz de relleno",
@@ -364,20 +403,20 @@ class IOSCamApp(ctk.CTk):
         )
         self._mirror_v_sw.pack(side="left")
 
-        self._bright_slider = self._add_slider(
-            card, "Brillo", -40.0, 40.0, 0.0, self._on_image_slider
+        self._bright_slider, self._bright_val_lbl = self._add_slider(
+            card, "Brillo", -40.0, 40.0, 0.0, "{:+.0f}", self._on_image_slider
         )
-        self._contrast_slider = self._add_slider(
-            card, "Contraste", 0.6, 1.6, 1.0, self._on_image_slider
+        self._contrast_slider, self._contrast_val_lbl = self._add_slider(
+            card, "Contraste", 0.6, 1.6, 1.0, "{:.2f}", self._on_image_slider
         )
-        self._sat_slider = self._add_slider(
-            card, "Saturación", 0.0, 2.0, 1.0, self._on_image_slider
+        self._sat_slider, self._sat_val_lbl = self._add_slider(
+            card, "Saturación", 0.0, 2.0, 1.0, "{:.2f}", self._on_image_slider
         )
-        self._warmth_slider = self._add_slider(
-            card, "Temperatura", -30.0, 30.0, 0.0, self._on_image_slider
+        self._warmth_slider, self._warmth_val_lbl = self._add_slider(
+            card, "Temperatura", -30.0, 30.0, 0.0, "{:+.0f}", self._on_image_slider
         )
-        self._sharp_slider = self._add_slider(
-            card, "Nitidez", 0.0, 1.0, 0.0, self._on_image_slider
+        self._sharp_slider, self._sharp_val_lbl = self._add_slider(
+            card, "Nitidez", 0.0, 1.0, 0.0, "{:.2f}", self._on_image_slider
         )
 
         ctk.CTkButton(
@@ -396,14 +435,28 @@ class IOSCamApp(ctk.CTk):
         min_v: float,
         max_v: float,
         default: float,
+        fmt: str,
         cmd,
-    ) -> ctk.CTkSlider:
-        lbl = ctk.CTkLabel(parent, text=label, font=ctk.CTkFont(size=12), text_color="#CBD5E1")
-        lbl.pack(anchor="w", padx=12, pady=(4, 0))
-        slider = ctk.CTkSlider(parent, from_=min_v, to=max_v, command=cmd)
+    ) -> tuple[ctk.CTkSlider, ctk.CTkLabel]:
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", padx=12, pady=(4, 0))
+        ctk.CTkLabel(row, text=label, font=ctk.CTkFont(size=12), text_color="#CBD5E1").pack(side="left")
+        val_lbl = ctk.CTkLabel(
+            row,
+            text=fmt.format(default),
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color="#60A5FA",
+        )
+        val_lbl.pack(side="right")
+
+        def _wrapped(v: float) -> None:
+            val_lbl.configure(text=fmt.format(float(v)))
+            cmd(v)
+
+        slider = ctk.CTkSlider(parent, from_=min_v, to=max_v, command=_wrapped)
         slider.set(default)
         slider.pack(fill="x", padx=12, pady=(2, 4))
-        return slider
+        return slider, val_lbl
 
     # ------------------------------------------------------------------ Discovery & USB
 
@@ -504,9 +557,24 @@ class IOSCamApp(ctk.CTk):
         self._client.send_command({"cmd": "set_resolution", "width": w, "height": h})
 
     def _on_fps_change(self, label: str) -> None:
-        fps = 60 if "60" in label else 30
+        fps = 60 if "60" in label else (24 if "24" in label else 30)
         self._target_fps = fps
         self._client.send_command({"cmd": "set_fps", "fps": fps})
+
+    def _on_bitrate_change(self, label: str) -> None:
+        try:
+            mbps = int(label.split()[0])
+        except ValueError:
+            mbps = 12
+        self._client.send_command({"cmd": "set_bitrate", "mbps": mbps})
+
+    def _on_output_scale_change(self, label: str) -> None:
+        if label.startswith("1080p"):
+            self._client.set_output_max_height(1080)
+        elif label.startswith("720p"):
+            self._client.set_output_max_height(720)
+        else:
+            self._client.set_output_max_height(None)
 
     def _on_zoom_change(self, val: float) -> None:
         self._client.send_command({"cmd": "set_zoom", "zoom": round(float(val), 2)})
@@ -558,6 +626,11 @@ class IOSCamApp(ctk.CTk):
         self._sat_slider.set(1.0)
         self._warmth_slider.set(0.0)
         self._sharp_slider.set(0.0)
+        self._bright_val_lbl.configure(text="+0")
+        self._contrast_val_lbl.configure(text="1.00")
+        self._sat_val_lbl.configure(text="1.00")
+        self._warmth_val_lbl.configure(text="+0")
+        self._sharp_val_lbl.configure(text="0.00")
         self._image_settings = ImageSettings()
 
     # ------------------------------------------------------------------ Video pipeline & Virtual Cam
@@ -597,6 +670,9 @@ class IOSCamApp(ctk.CTk):
             self._latest_rgb = processed
             self._preview_dirty = True
 
+    def _handle_bandwidth(self, mbps: float) -> None:
+        self._measured_mbps = mbps
+
     def _handle_status(self, status: dict[str, Any]) -> None:
         self.after(0, self._apply_status, status)
 
@@ -620,6 +696,20 @@ class IOSCamApp(ctk.CTk):
                     if lid == active:
                         self._lens_menu.set(lname)
                         break
+
+        w = status.get("width")
+        if isinstance(w, int):
+            if w >= 3840:
+                self._res_menu.set("4K (3840x2160)")
+            elif w >= 1920:
+                self._res_menu.set("1080p (1920x1080)")
+            else:
+                self._res_menu.set("720p (1280x720)")
+
+        fps = status.get("fps")
+        if isinstance(fps, int) and fps in (24, 30, 60):
+            self._target_fps = fps
+            self._fps_menu.set(f"{fps} FPS")
 
     def _handle_connection_change(self, state: str, text: str) -> None:
         self.after(0, self._apply_connection_change, state, text)
@@ -646,22 +736,27 @@ class IOSCamApp(ctk.CTk):
                 self._preview_dirty = False
 
         if frame_to_draw is not None:
+            fh, fw = frame_to_draw.shape[:2]
             pw = max(320, self._preview_frame.winfo_width() - 24)
             ph = max(240, self._preview_frame.winfo_height() - 24)
-            fh, fw = frame_to_draw.shape[:2]
-            scale = min(pw / fw, ph / fh)
-            nw, nh = max(1, int(fw * scale)), max(1, int(fh * scale))
-            resized = cv2.resize(frame_to_draw, (nw, nh), interpolation=cv2.INTER_AREA)
+
+            # Fast 2x subsample before resize when previewing 4K to keep UI latency near zero
+            sample = frame_to_draw[::2, ::2] if fw >= 2560 else frame_to_draw
+            sh, sw = sample.shape[:2]
+            scale = min(pw / sw, ph / sh)
+            nw, nh = max(1, int(sw * scale)), max(1, int(sh * scale))
+            resized = cv2.resize(sample, (nw, nh), interpolation=cv2.INTER_LINEAR)
             pil_img = Image.fromarray(resized)
             ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(nw, nh))
             self._preview_label.configure(image=ctk_img, text="")
-            self._preview_label._img_ref = ctk_img  # keep reference
+            self._preview_label._img_ref = ctk_img
 
-            vcam_str = "ACTIVA (OBS Virtual Camera)" if self._vcam.enabled else "Apagada"
+            vcam_str = "ACTIVA" if self._vcam.enabled else "Apagada"
             bat = self._device_status.get("battery")
-            bat_str = f"  |  Batería iPhone: {int(bat * 100)}%" if isinstance(bat, (int, float)) else ""
+            bat_str = f"  |  Batería: {int(bat * 100)}%" if isinstance(bat, (int, float)) and bat >= 0 else ""
+            bw_str = f"  |  {self._measured_mbps:.1f} Mbps" if self._measured_mbps > 0.05 else ""
             self._stats_label.configure(
-                text=f"{fw}x{fh} @ {self._measured_fps:.1f} FPS  |  Cámara Virtual: {vcam_str}{bat_str}"
+                text=f"{fw}×{fh} @ {self._measured_fps:.1f} FPS{bw_str}  |  Cámara Virtual: {vcam_str}{bat_str}"
             )
 
         self.after(30, self._ui_tick)
@@ -676,7 +771,7 @@ class IOSCamApp(ctk.CTk):
             self._test_running = True
             self._test_stop.clear()
             self._test_btn.configure(text="Detener Simulador", fg_color="#7C2D12")
-            self._apply_connection_change("connected", "Modo Simulador H.264 (1080p)")
+            self._apply_connection_change("connected", "Modo Simulador H.264 (720p)")
             self._test_thread = threading.Thread(target=self._run_test_stream, daemon=True)
             self._test_thread.start()
 

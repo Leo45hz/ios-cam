@@ -1,4 +1,4 @@
-"""Connection manager for iOS Cam (USB via usbmuxd or Wi-Fi TCP) with auto-reconnect."""
+"""Connection manager for iOS Cam (USB via usbmuxd or Wi-Fi TCP) with decoupled processing."""
 
 from __future__ import annotations
 
@@ -30,17 +30,25 @@ class IOSCamClient:
         on_frame: Callable[[np.ndarray, int], None],
         on_status: Callable[[dict[str, Any]], None],
         on_connection_change: Callable[[str, str], None],
+        on_bandwidth: Callable[[float], None] | None = None,
     ) -> None:
         self._on_frame = on_frame
         self._on_status = on_status
         self._on_connection_change = on_connection_change
+        self._on_bandwidth = on_bandwidth
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._send_queue: queue.Queue[bytes] = queue.Queue(maxsize=64)
         self._decoder = H264Decoder()
 
-        self._mode: str = "none"  # "usb" | "wifi" | "none"
+        # Latest-frame slot decouples TCP reading/decoding from image processing & VirtualCam
+        self._slot_lock = threading.Lock()
+        self._slot_event = threading.Event()
+        self._pending_frame: tuple[np.ndarray, int] | None = None
+        self._target_max_height: int | None = None
+
+        self._mode: str = "none"
         self._target_device_id: int | None = None
         self._target_ip: str = ""
         self._target_port: int = DEFAULT_TCP_PORT
@@ -49,6 +57,9 @@ class IOSCamClient:
     @property
     def is_connected(self) -> bool:
         return self._connected
+
+    def set_output_max_height(self, max_height: int | None) -> None:
+        self._target_max_height = max_height
 
     def connect_usb(self, device_id: int, port: int = DEFAULT_TCP_PORT) -> None:
         self.disconnect()
@@ -66,6 +77,7 @@ class IOSCamClient:
 
     def disconnect(self) -> None:
         self._stop_event.set()
+        self._slot_event.set()
         self._connected = False
         while not self._send_queue.empty():
             try:
@@ -88,6 +100,7 @@ class IOSCamClient:
 
     def _start_worker(self) -> None:
         self._stop_event.clear()
+        self._slot_event.clear()
         self._decoder.reset()
         self._thread = threading.Thread(target=self._run, name="ioscam-client", daemon=True)
         self._thread.start()
@@ -104,64 +117,107 @@ class IOSCamClient:
         raise RuntimeError("Invalid connection mode")
 
     def _run(self) -> None:
-        while not self._stop_event.is_set():
-            sock: socket.socket | None = None
-            writer_stop = threading.Event()
-            try:
-                label = "USB" if self._mode == "usb" else f"Wi-Fi ({self._target_ip})"
-                self._on_connection_change("connecting", f"Conectando por {label}...")
-                sock = self._open_socket()
+        consumer_stop = threading.Event()
+        consumer = threading.Thread(
+            target=self._frame_consumer_loop,
+            args=(consumer_stop,),
+            name="ioscam-frame-consumer",
+            daemon=True,
+        )
+        consumer.start()
+
+        try:
+            while not self._stop_event.is_set():
+                sock: socket.socket | None = None
+                writer_stop = threading.Event()
                 try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
-
-                self._connected = True
-                self._decoder.reset()
-                self._on_connection_change("connected", f"Conectado por {label}")
-
-                # Ask iOS encoder for an immediate SPS/PPS + IDR keyframe
-                self.send_command({"cmd": "request_keyframe"})
-
-                writer = threading.Thread(
-                    target=self._writer_loop,
-                    args=(sock, writer_stop),
-                    name="ioscam-writer",
-                    daemon=True,
-                )
-                writer.start()
-
-                while not self._stop_event.is_set():
-                    pkt = read_packet(sock)
-                    if pkt.frame_type == FRAME_VIDEO_H264:
-                        frames = self._decoder.decode(pkt.payload, is_keyframe=pkt.is_keyframe)
-                        for rgb in frames:
-                            self._on_frame(rgb, pkt.timestamp_us)
-                    elif pkt.frame_type == FRAME_STATUS_JSON:
-                        try:
-                            self._on_status(pkt.decode_json())
-                        except ValueError:
-                            pass
-                    elif pkt.frame_type == FRAME_PING:
-                        pass
-
-            except ConnectionRefusedError as exc:
-                self._connected = False
-                self._on_connection_change("waiting_app", str(exc))
-                self._sleep_interruptible(1.5)
-            except (OSError, ConnectionError, ValueError) as exc:
-                self._connected = False
-                if not self._stop_event.is_set():
-                    self._on_connection_change("reconnecting", f"Reconectando... ({exc})")
-                    self._sleep_interruptible(1.5)
-            finally:
-                self._connected = False
-                writer_stop.set()
-                if sock is not None:
+                    label = "USB" if self._mode == "usb" else f"Wi-Fi ({self._target_ip})"
+                    self._on_connection_change("connecting", f"Conectando por {label}...")
+                    sock = self._open_socket()
                     try:
-                        sock.close()
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
                     except OSError:
                         pass
+
+                    self._connected = True
+                    self._decoder.reset()
+                    self._on_connection_change("connected", f"Conectado por {label}")
+
+                    self.send_command({"cmd": "request_keyframe"})
+
+                    writer = threading.Thread(
+                        target=self._writer_loop,
+                        args=(sock, writer_stop),
+                        name="ioscam-writer",
+                        daemon=True,
+                    )
+                    writer.start()
+
+                    bytes_window = 0
+                    bw_ts = time.monotonic()
+
+                    while not self._stop_event.is_set():
+                        pkt = read_packet(sock)
+                        bytes_window += len(pkt.payload) + 14
+                        now = time.monotonic()
+                        if now - bw_ts >= 1.0:
+                            mbps = (bytes_window * 8.0) / ((now - bw_ts) * 1_000_000.0)
+                            if self._on_bandwidth is not None:
+                                self._on_bandwidth(mbps)
+                            bytes_window = 0
+                            bw_ts = now
+
+                        if pkt.frame_type == FRAME_VIDEO_H264:
+                            frames = self._decoder.decode(
+                                pkt.payload,
+                                is_keyframe=pkt.is_keyframe,
+                                target_max_height=self._target_max_height,
+                            )
+                            if frames:
+                                latest = frames[-1]
+                                with self._slot_lock:
+                                    self._pending_frame = (latest, pkt.timestamp_us)
+                                self._slot_event.set()
+                        elif pkt.frame_type == FRAME_STATUS_JSON:
+                            try:
+                                self._on_status(pkt.decode_json())
+                            except ValueError:
+                                pass
+                        elif pkt.frame_type == FRAME_PING:
+                            pass
+
+                except ConnectionRefusedError as exc:
+                    self._connected = False
+                    self._on_connection_change("waiting_app", str(exc))
+                    self._sleep_interruptible(1.5)
+                except (OSError, ConnectionError, ValueError) as exc:
+                    self._connected = False
+                    if not self._stop_event.is_set():
+                        self._on_connection_change("reconnecting", f"Reconectando... ({exc})")
+                        self._sleep_interruptible(1.5)
+                finally:
+                    self._connected = False
+                    writer_stop.set()
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+        finally:
+            consumer_stop.set()
+            self._slot_event.set()
+
+    def _frame_consumer_loop(self, consumer_stop: threading.Event) -> None:
+        while not consumer_stop.is_set() and not self._stop_event.is_set():
+            self._slot_event.wait(timeout=0.2)
+            self._slot_event.clear()
+            with self._slot_lock:
+                item = self._pending_frame
+                self._pending_frame = None
+            if item is not None:
+                rgb, ts = item
+                self._on_frame(rgb, ts)
 
     def _writer_loop(self, sock: socket.socket, writer_stop: threading.Event) -> None:
         while not writer_stop.is_set() and not self._stop_event.is_set():

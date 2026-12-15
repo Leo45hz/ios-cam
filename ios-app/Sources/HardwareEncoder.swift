@@ -8,7 +8,7 @@ final class HardwareEncoder {
     private var width: Int32 = 0
     private var height: Int32 = 0
     private var fps: Int32 = 30
-    private var bitrate: Int = 10_000_000
+    private var bitrate: Int = 12_000_000
     private var forceNextKeyframe = true
     private let queue = DispatchQueue(label: "com.ioscam.encoder", qos: .userInteractive)
 
@@ -30,6 +30,19 @@ final class HardwareEncoder {
             self.bitrate = bitrate
             self.teardownSession()
             self.createSession()
+        }
+    }
+
+    func setBitrate(_ newBitrate: Int) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.bitrate = max(2_000_000, min(40_000_000, newBitrate))
+            if let s = self.session {
+                VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: self.bitrate))
+                let byteLimit = Double(self.bitrate) / 8.0 * 1.4
+                let limits: CFArray = [NSNumber(value: byteLimit), NSNumber(value: 1.0)] as CFArray
+                VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
+            }
         }
     }
 
@@ -65,7 +78,7 @@ final class HardwareEncoder {
                 session,
                 imageBuffer: pixelBuffer,
                 presentationTimeStamp: pts,
-                duration: CMTime(value: 1, timescale: self.fps),
+                duration: CMTime(value: 1, timescale: max(1, self.fps)),
                 frameProperties: frameProps,
                 sourceFrameRefcon: nil,
                 infoFlagsOut: nil
@@ -106,9 +119,15 @@ final class HardwareEncoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
+
+        let byteLimit = Double(bitrate) / 8.0 * 1.4
+        let limits: CFArray = [NSNumber(value: byteLimit), NSNumber(value: 1.0)] as CFArray
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
+
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1.0))
         VTCompressionSessionPrepareToEncodeFrames(s)
 
         self.session = s

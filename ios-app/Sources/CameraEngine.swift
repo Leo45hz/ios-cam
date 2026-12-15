@@ -5,6 +5,7 @@ import UIKit
 struct LensOption: Identifiable, Hashable {
     let id: String
     let label: String
+    let shortLabel: String
     let deviceType: AVCaptureDevice.DeviceType
     let position: AVCaptureDevice.Position
 }
@@ -15,7 +16,15 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     @Published private(set) var availableLenses: [LensOption] = []
     @Published private(set) var activeLensId: String = "back_wide"
     @Published private(set) var currentResolution: (width: Int32, height: Int32) = (1920, 1080)
+    @Published private(set) var resolutionPreset: String = "1080p"
     @Published private(set) var currentFPS: Int32 = 30
+    @Published private(set) var requestedFPS: Int32 = 30
+    @Published private(set) var bitrateMbps: Int = 12
+    @Published private(set) var zoomFactor: CGFloat = 1.0
+    @Published private(set) var isAutoFocus: Bool = true
+    @Published private(set) var manualFocusPos: Float = 0.5
+    @Published private(set) var exposureEV: Float = 0.0
+    @Published private(set) var stabilizationEnabled: Bool = false
     @Published private(set) var isTorchOn: Bool = false
 
     private let sessionQueue = DispatchQueue(label: "com.ioscam.camera.session")
@@ -27,8 +36,10 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var targetWidth: Int32 = 1920
     private var targetHeight: Int32 = 1080
     private var targetFPS: Int32 = 30
+    private var customBitrateMbps: Int?
 
     let encoder = HardwareEncoder()
+    var shouldAcceptFrame: (() -> Bool)?
     var onStatusChanged: (() -> Void)?
 
     override init() {
@@ -70,7 +81,22 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
     }
 
+    func setResolutionPreset(_ preset: String) {
+        switch preset {
+        case "4K":
+            setResolution(width: 3840, height: 2160)
+        case "720p":
+            setResolution(width: 1280, height: 720)
+        default:
+            setResolution(width: 1920, height: 1080)
+        }
+    }
+
     func setResolution(width: Int32, height: Int32) {
+        let label = width >= 3840 ? "4K" : (width >= 1920 ? "1080p" : "720p")
+        DispatchQueue.main.async {
+            self.resolutionPreset = label
+        }
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.targetWidth = width
@@ -80,35 +106,71 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     func setFPS(_ fps: Int32) {
+        let clamped = max(15, min(60, fps))
+        DispatchQueue.main.async {
+            self.requestedFPS = clamped
+        }
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.targetFPS = max(15, min(60, fps))
+            self.targetFPS = clamped
             self.applyFormatAndFPS()
+        }
+    }
+
+    func setBitrateMbps(_ mbps: Int) {
+        let clamped = max(3, min(40, mbps))
+        customBitrateMbps = clamped
+        DispatchQueue.main.async {
+            self.bitrateMbps = clamped
+        }
+        encoder.setBitrate(clamped * 1_000_000)
+        DispatchQueue.main.async {
+            self.onStatusChanged?()
+        }
+    }
+
+    func setStabilization(_ enabled: Bool) {
+        DispatchQueue.main.async {
+            self.stabilizationEnabled = enabled
+        }
+        sessionQueue.async { [weak self] in
+            guard let self, let conn = self.videoOutput.connection(with: .video) else { return }
+            if conn.isVideoStabilizationSupported {
+                conn.preferredVideoStabilizationMode = enabled ? .standard : .off
+            }
         }
     }
 
     func setZoom(_ factor: CGFloat) {
         sessionQueue.async { [weak self] in
-            guard let device = self?.currentDevice else { return }
+            guard let self, let device = self.currentDevice else { return }
             let clamped = max(device.minAvailableVideoZoomFactor, min(factor, min(device.maxAvailableVideoZoomFactor, 10.0)))
             do {
                 try device.lockForConfiguration()
                 device.videoZoomFactor = clamped
                 device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self.zoomFactor = clamped
+                }
             } catch {}
         }
     }
 
     func setFocus(mode: String, value: Float) {
         sessionQueue.async { [weak self] in
-            guard let device = self?.currentDevice else { return }
+            guard let self, let device = self.currentDevice else { return }
             do {
                 try device.lockForConfiguration()
                 if mode == "auto", device.isFocusModeSupported(.continuousAutoFocus) {
                     device.focusMode = .continuousAutoFocus
+                    DispatchQueue.main.async { self.isAutoFocus = true }
                 } else if device.isFocusModeSupported(.locked), device.isLockingFocusWithCustomLensPositionSupported {
                     let pos = max(0.0, min(1.0, value))
                     device.setFocusModeLocked(lensPosition: pos)
+                    DispatchQueue.main.async {
+                        self.isAutoFocus = false
+                        self.manualFocusPos = pos
+                    }
                 }
                 device.unlockForConfiguration()
             } catch {}
@@ -117,19 +179,23 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     func setExposure(mode: String, ev: Float) {
         sessionQueue.async { [weak self] in
-            guard let device = self?.currentDevice else { return }
+            guard let self, let device = self.currentDevice else { return }
             do {
                 try device.lockForConfiguration()
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
                 }
+                let targetEV: Float
                 if mode == "auto" {
-                    device.setExposureTargetBias(0.0)
+                    targetEV = 0.0
                 } else {
-                    let clamped = max(device.minExposureTargetBias, min(device.maxExposureTargetBias, ev))
-                    device.setExposureTargetBias(clamped)
+                    targetEV = max(device.minExposureTargetBias, min(device.maxExposureTargetBias, ev))
                 }
+                device.setExposureTargetBias(targetEV)
                 device.unlockForConfiguration()
+                DispatchQueue.main.async {
+                    self.exposureEV = targetEV
+                }
             } catch {}
         }
     }
@@ -165,7 +231,8 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             "lenses": lensPayload,
             "width": Int(currentResolution.width),
             "height": Int(currentResolution.height),
-            "fps": Int(currentFPS)
+            "fps": Int(currentFPS),
+            "bitrate_mbps": bitrateMbps
         ]
     }
 
@@ -180,11 +247,11 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         for dev in backDiscovery.devices {
             switch dev.deviceType {
             case .builtInUltraWideCamera:
-                list.append(LensOption(id: "back_ultrawide", label: "0.5x Ultra Gran Angular", deviceType: .builtInUltraWideCamera, position: .back))
+                list.append(LensOption(id: "back_ultrawide", label: "0.5x Ultra Gran Angular", shortLabel: "0.5x", deviceType: .builtInUltraWideCamera, position: .back))
             case .builtInWideAngleCamera:
-                list.append(LensOption(id: "back_wide", label: "1x Gran Angular (Principal)", deviceType: .builtInWideAngleCamera, position: .back))
+                list.append(LensOption(id: "back_wide", label: "1x Gran Angular (Principal)", shortLabel: "1x", deviceType: .builtInWideAngleCamera, position: .back))
             case .builtInTelephotoCamera:
-                list.append(LensOption(id: "back_telephoto", label: "Telefoto", deviceType: .builtInTelephotoCamera, position: .back))
+                list.append(LensOption(id: "back_telephoto", label: "Telefoto", shortLabel: "Tele", deviceType: .builtInTelephotoCamera, position: .back))
             default:
                 break
             }
@@ -196,7 +263,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             position: .front
         )
         if !frontDiscovery.devices.isEmpty {
-            list.append(LensOption(id: "front_wide", label: "Cámara Frontal", deviceType: .builtInWideAngleCamera, position: .front))
+            list.append(LensOption(id: "front_wide", label: "Cámara Frontal", shortLabel: "Frontal", deviceType: .builtInWideAngleCamera, position: .front))
         }
 
         DispatchQueue.main.async {
@@ -234,6 +301,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 DispatchQueue.main.async {
                     self.activeLensId = lens.id
                     self.isTorchOn = false
+                    self.zoomFactor = 1.0
                 }
             }
         } catch {
@@ -261,7 +329,7 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 conn.videoOrientation = .landscapeRight
             }
             if conn.isVideoStabilizationSupported {
-                conn.preferredVideoStabilizationMode = .standard
+                conn.preferredVideoStabilizationMode = stabilizationEnabled ? .standard : .off
             }
         }
 
@@ -285,7 +353,6 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
             let pixels = Int64(dims.width) * Int64(dims.height)
             let diff = abs(pixels - desiredPixels)
-            // Prefer exact match and 420f video range
             if diff < bestScore {
                 bestScore = diff
                 bestFormat = fmt
@@ -313,12 +380,16 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             device.unlockForConfiguration()
         } catch {}
 
-        let bitrate = dims.width >= 3840 ? 22_000_000 : (dims.width >= 1920 ? 10_000_000 : 5_000_000)
-        encoder.configure(width: dims.width, height: dims.height, fps: actualFPS, bitrate: bitrate)
+        let defaultMbps = dims.width >= 3840 ? 20 : (dims.width >= 1920 ? 12 : 6)
+        let mbps = customBitrateMbps ?? defaultMbps
+        encoder.configure(width: dims.width, height: dims.height, fps: actualFPS, bitrate: mbps * 1_000_000)
 
+        let resLabel = dims.width >= 3840 ? "4K" : (dims.width >= 1920 ? "1080p" : "720p")
         DispatchQueue.main.async {
             self.currentResolution = (dims.width, dims.height)
             self.currentFPS = actualFPS
+            self.resolutionPreset = resLabel
+            self.bitrateMbps = mbps
             self.onStatusChanged?()
         }
     }
@@ -328,6 +399,9 @@ final class CameraEngine: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        if let check = shouldAcceptFrame, !check() {
+            return
+        }
         encoder.encode(sampleBuffer: sampleBuffer)
     }
 }

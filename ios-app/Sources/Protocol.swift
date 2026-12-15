@@ -4,7 +4,9 @@ enum CamProtocol {
     static let tcpPort: UInt16 = 54321
     static let udpDiscoveryPort: UInt16 = 54322
 
+    // Frame types
     static let frameVideoH264: UInt8 = 0x01
+    static let frameVideoHEVC: UInt8 = 0x05   // H.265/HEVC
     static let frameStatusJSON: UInt8 = 0x02
     static let frameControlJSON: UInt8 = 0x03
     static let framePing: UInt8 = 0x04

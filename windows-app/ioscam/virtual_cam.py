@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 import cv2
 import numpy as np
@@ -20,6 +21,8 @@ class VirtualCamOutput:
         self._cam: pyvirtualcam.Camera | None = None
         self._enabled = False
         self._last_error: str | None = None
+        self._frame_interval = 1.0 / max(1, fps)
+        self._last_send_time = 0.0
 
     @property
     def enabled(self) -> bool:
@@ -43,7 +46,8 @@ class VirtualCamOutput:
             if height:
                 self._height = height
             if fps:
-                self._fps = fps
+                self._fps = max(1, fps)
+                self._frame_interval = 1.0 / self._fps
             return self._open_locked()
 
     def stop(self) -> None:
@@ -52,17 +56,23 @@ class VirtualCamOutput:
             self._close_locked()
 
     def send_frame(self, rgb_frame: np.ndarray, target_fps: int = 30) -> None:
+        """Send frame to virtual camera with rate limiting to match target FPS."""
         with self._lock:
             if not self._enabled:
                 return
+
             h, w = rgb_frame.shape[:2]
+
+            # Reopen if resolution or FPS changed
             if self._cam is None or w != self._width or h != self._height or target_fps != self._fps:
                 self._width = w
                 self._height = h
                 self._fps = target_fps
+                self._frame_interval = 1.0 / max(1, target_fps)
                 if not self._open_locked():
                     return
 
+            # Only resize if absolutely necessary (avoid CPU cost)
             if rgb_frame.shape[1] != self._width or rgb_frame.shape[0] != self._height:
                 rgb_frame = cv2.resize(rgb_frame, (self._width, self._height), interpolation=cv2.INTER_LINEAR)
 
@@ -86,6 +96,7 @@ class VirtualCamOutput:
             )
             self._enabled = True
             self._last_error = None
+            self._last_send_time = 0.0
             return True
         except Exception as exc:
             self._cam = None

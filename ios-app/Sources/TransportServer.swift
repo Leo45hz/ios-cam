@@ -10,7 +10,11 @@ final class TransportServer: ObservableObject {
 
     private var listener: NWListener?
     private var activeConnection: NWConnection?
+    private let stateLock = NSLock()
     private var connectionReady = false
+    private var inFlightVideoFrames = 0
+    private let maxInFlightVideoFrames = 2
+
     private let networkQueue = DispatchQueue(label: "com.ioscam.transport", qos: .userInteractive)
     private let accumulator = PacketAccumulator()
     private var beaconTimer: DispatchSourceTimer?
@@ -18,6 +22,15 @@ final class TransportServer: ObservableObject {
 
     var onControlCommand: (([String: Any]) -> Void)?
     var onClientConnected: (() -> Void)?
+
+    /// Fast non-blocking backpressure check before encoding a camera frame.
+    /// Prevents TCP send buffer bloat (multi-second lag) when Wi-Fi or PC decoder slows down.
+    var canAcceptVideoFrame: Bool {
+        stateLock.lock()
+        let ok = connectionReady && inFlightVideoFrames < maxInFlightVideoFrames
+        stateLock.unlock()
+        return ok
+    }
 
     func start() {
         updateLocalIP()
@@ -32,6 +45,10 @@ final class TransportServer: ObservableObject {
             close(udpSocket)
             udpSocket = -1
         }
+        stateLock.lock()
+        connectionReady = false
+        inFlightVideoFrames = 0
+        stateLock.unlock()
         activeConnection?.cancel()
         activeConnection = nil
         listener?.cancel()
@@ -46,9 +63,24 @@ final class TransportServer: ObservableObject {
             timestampUs: timestampUs,
             payload: data
         )
+
+        stateLock.lock()
+        let ready = connectionReady
+        if ready {
+            inFlightVideoFrames += 1
+        }
+        stateLock.unlock()
+
+        guard ready else { return }
+
         networkQueue.async { [weak self] in
-            guard let self, self.connectionReady, let conn = self.activeConnection else { return }
-            conn.send(content: packet, completion: .contentProcessed { _ in })
+            guard let self, let conn = self.activeConnection else {
+                self?.decrementInFlight()
+                return
+            }
+            conn.send(content: packet, completion: .contentProcessed { [weak self] _ in
+                self?.decrementInFlight()
+            })
         }
     }
 
@@ -57,9 +89,19 @@ final class TransportServer: ObservableObject {
             return
         }
         networkQueue.async { [weak self] in
-            guard let self, self.connectionReady, let conn = self.activeConnection else { return }
+            guard let self, let conn = self.activeConnection else { return }
+            self.stateLock.lock()
+            let ready = self.connectionReady
+            self.stateLock.unlock()
+            guard ready else { return }
             conn.send(content: packet, completion: .contentProcessed { _ in })
         }
+    }
+
+    private func decrementInFlight() {
+        stateLock.lock()
+        inFlightVideoFrames = max(0, inFlightVideoFrames - 1)
+        stateLock.unlock()
     }
 
     private func startTCPListener() {
@@ -97,13 +139,21 @@ final class TransportServer: ObservableObject {
         activeConnection?.cancel()
         accumulator.reset()
         activeConnection = conn
+
+        stateLock.lock()
         connectionReady = false
+        inFlightVideoFrames = 0
+        stateLock.unlock()
 
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
             case .ready:
+                self.stateLock.lock()
                 self.connectionReady = true
+                self.inFlightVideoFrames = 0
+                self.stateLock.unlock()
+
                 DispatchQueue.main.async {
                     self.isClientConnected = true
                     self.statusMessage = "Conectado a PC"
@@ -112,7 +162,11 @@ final class TransportServer: ObservableObject {
                 self.receiveLoop(conn)
             case .failed, .cancelled:
                 if self.activeConnection === conn {
+                    self.stateLock.lock()
                     self.connectionReady = false
+                    self.inFlightVideoFrames = 0
+                    self.stateLock.unlock()
+
                     DispatchQueue.main.async {
                         self.isClientConnected = false
                         self.statusMessage = "Esperando PC (USB o Wi-Fi)"
@@ -165,6 +219,7 @@ final class TransportServer: ObservableObject {
 
     private func sendBeacon() {
         guard udpSocket >= 0 else { return }
+        updateLocalIP()
         let payload: [String: Any] = [
             "app": "ios-cam",
             "name": UIDevice.current.name,
@@ -190,7 +245,7 @@ final class TransportServer: ObservableObject {
     }
 
     private func updateLocalIP() {
-        var address = "No conectado a Wi-Fi"
+        var address = "Sin Wi-Fi"
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&ifaddr) == 0 {
             var ptr = ifaddr
@@ -211,7 +266,9 @@ final class TransportServer: ObservableObject {
             freeifaddrs(ifaddr)
         }
         DispatchQueue.main.async {
-            self.localIPAddress = address
+            if self.localIPAddress != address {
+                self.localIPAddress = address
+            }
         }
     }
 }

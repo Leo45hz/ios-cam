@@ -5,3 +5,4 @@ numpy>=1.26.0
 pillow>=10.0.0
 pyvirtualcam>=0.11.0
 qrcode>=7.4.0
+pyinstaller>=6.0.0
